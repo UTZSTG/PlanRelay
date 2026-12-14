@@ -2,7 +2,7 @@
 
 **独立的文件化规划 Skill，适用于需要中断、恢复和分阶段验收的 Codex 任务。** 从创建计划到记录提交和验收，全程使用本地 Python 标准库。无需安装 `planning-with-files`、无人值守技能或桌面插件。
 
-`$plan-relay` · **2.0.0** · Python 3.10+ · [GPL-3.0-only](LICENSE)
+`$plan-relay` · **2.1.0** · Python 3.10+ · [GPL-3.0-only](LICENSE)
 
 ## 安装与调用
 
@@ -37,6 +37,10 @@ python -I -B -X utf8 $cli note --root "$PWD" --plan demo --binding $p.binding --
 每次成功写入后使用新版本。`reserve` 先保存提交意图，`receipt` 登记观察，`resolve` 在独立核实后结束尝试，`accept` 才推进阶段。断线后先 `check`：存在 `pending` 时查原作业，不重发。程序会拒绝重复事件、过期写入、错误作业号和未决提交下的阶段验收。证据是否真实仍需协调者判断。
 
 完整命令、回执字段、暂停恢复与冲突处理见[操作协议](references/binding.md)，技能入口见 [SKILL.md](SKILL.md)。
+
+## 2.1：桌面等待和人工粘贴
+
+`check` 可读回桌面偏好、连续冲突次数、恢复条件和人工交接标记。等待桌面不占提交名额；给用户粘贴内容前先登记一次人工尝试，重启或桌面恢复空闲都不会自动清除待核状态。只有独立证据才能结束核对。详见[操作协议](references/binding.md)。兼容 2.0 计划，无需迁移；本技能不监听键鼠、不接管桌面。
 
 ## 兼容与协作
 

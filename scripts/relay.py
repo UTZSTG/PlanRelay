@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """PlanRelay 2: local planning, checkpoints and receipt reconciliation. No job execution."""
 import argparse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -171,7 +171,8 @@ def summary(s):
     return dict(mode='relay', writable=True, attested=False, run_id=s['run_id'],
                 revision=s['revision'], state=s['state'], goal=s['goal'], next_step=s['next'],
                 step=None if s['state'] == 'completed' else str(s['index'] + 1),
-                total=len(s['phases']), pending=s['pending'], last=s['log'][-1])
+                total=len(s['phases']), pending=s['pending'], last=s['log'][-1],
+                desktop=s.get('desktop'), engine='2.1.0')
 
 
 def start(a):
@@ -198,6 +199,8 @@ def receipt(s, binding, raw):
     require(r['effect'] in ('observed', 'uncertain', 'blocked', 'manual', 'running'), 'invalid_effect')
     require(r['effect'] != 'running' or (r['job_id'] and r['evidence']), 'missing_evidence')
     require(key == r['event_id'], 'invalid_receipt')
+    if r['effect'] == 'manual':
+        p['manual'] = True  # sticky even if another observation arrives
     s['events'].append(key)
     p.update(job_id=r['job_id'], since=when.isoformat(), last_receipt=r)
     return json.dumps(r, ensure_ascii=False, separators=(',', ':'))
@@ -218,6 +221,27 @@ def update(s, binding, a, now):
         if a.next_step:
             s['next'] = text(a.next_step)
         return note
+    if op == 'desktop':
+        require(a.mode in ('auto', 'background', 'exclusive', 'locked'), 'invalid_mode')
+        require(a.reason in ('ready', 'busy', 'unknown', 'conflict', 'user', 'away'), 'invalid_reason')
+        prior = s.get('desktop') or {}
+        if prior.get('mode') == 'locked' and a.mode != 'locked':
+            require(a.handback, 'handback_required')
+        if a.mode == 'exclusive' and prior.get('mode') != 'exclusive':
+            require(a.handback, 'handback_required')
+        conflicts = prior.get('conflicts', 0)
+        deadline = prior.get('cooldown_until')
+        if a.reason == 'ready':
+            require(not deadline or datetime.fromisoformat(now) >= datetime.fromisoformat(deadline), 'desktop_cooling')
+            require(conflicts < 2 or a.handback, 'handback_required')
+        if a.reason == 'conflict':
+            conflicts += 1
+            deadline = (datetime.fromisoformat(now) + timedelta(seconds=120)).isoformat()
+        elif a.handback or a.reason == 'ready':
+            conflicts = 0
+        s['desktop'] = dict(mode=a.mode, reason=a.reason, conflicts=conflicts,
+                            observed_at=now, cooldown_until=deadline, next_check=text(a.next_step))
+        return json.dumps(s['desktop'], ensure_ascii=False)
     if op == 'receipt':
         return receipt(s, binding, sys.stdin.buffer.read().decode('utf-8-sig'))
     if op == 'resolve':
@@ -225,6 +249,8 @@ def update(s, binding, a, now):
         require(p and p['attempt_id'] == a.attempt and p['job_id'] == a.job, 'wrong_attempt')
         require(a.outcome in ('success', 'failed', 'not_sent'), 'invalid_outcome')
         require(a.outcome != 'not_sent' or not p['job_id'], 'wrong_job')
+        if p.get('manual') and a.outcome == 'not_sent':
+            require(a.withdrawn, 'manual_withdrawal_required')
         evidence = text(a.evidence)
         s['pending'] = None
         if a.outcome == 'success':
@@ -241,6 +267,8 @@ def update(s, binding, a, now):
         s['pending'] = dict(binding=binding, run_id=s['run_id'], step=str(s['index']+1),
                             target=text(a.target), input_version=text(a.input_version),
                             attempt_id=attempt, since=now, job_id=None)
+        if a.manual:
+            s['pending']['manual'] = True
         return 'submission_pending ' + json.dumps(s['pending'], ensure_ascii=False)
     require(op == 'accept', 'invalid_action')
     require(s.get('last_outcome') not in ('failed', 'not_sent'), 'unsuccessful_attempt')
@@ -315,12 +343,20 @@ def execute(a, folder, pin):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices='init check note finding reserve receipt resolve accept pause resume stop repair'.split())
+    parser.add_argument('action', choices='init check note finding desktop reserve receipt resolve accept pause resume stop repair'.split())
     for opt in 'root plan binding run goal note next-step attempt target input-version evidence job outcome'.split():
         parser.add_argument('--' + opt)
+    parser.add_argument('--mode')
+    parser.add_argument('--reason')
+    parser.add_argument('--handback', action='store_true')
+    parser.add_argument('--manual', action='store_true')
+    parser.add_argument('--withdrawn', action='store_true')
     parser.add_argument('--revision', type=int)
     parser.add_argument('--phase', action='append')
     a = parser.parse_args()
+    require(not a.manual or a.action == 'reserve', 'invalid_action')
+    require(not a.withdrawn or (a.action == 'resolve' and a.outcome == 'not_sent'), 'invalid_action')
+    require(not (a.mode or a.reason or a.handback) or a.action == 'desktop', 'invalid_action')
     if a.action == 'init':
         require(not any((a.binding, a.run, a.revision is not None)), 'invalid_selector')
         require(a.goal and a.phase, 'missing_goal_or_phases')

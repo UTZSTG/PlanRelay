@@ -1,4 +1,4 @@
-# 操作协议 · 2.0
+# 操作协议 · 2.1
 
 在目标项目根运行 `python -I -B -X utf8 <已安装的 relay.py 绝对路径> <动作> [选项]`。默认项目根为当前目录，显式 `--root`（绝对路径）优先于 `PWF_PLAN_ROOT`，`--plan` 优先于 `PLAN_ID`。先确认选择器指向预期项目。命名计划在 `.planning/<ID>`，ID 以字母或数字开头，仅用 ASCII 字母、数字、下划线、短横线，最长 80 字符。多个命名计划必须指定 ID。根计划与命名计划并存且无有效指针时拒绝猜测；不写活动指针。不要将项目文件夹当作技能安装目录。
 
@@ -19,6 +19,12 @@
 
 `event_id` 在运行内唯一，重送保持原号。`observed_at` 使用带时区的 ISO 8601 时间，不早于登记或前次观察。`window`、`job_id`、`evidence`、`next_check` 为非敏感单行摘要或 null。已知作业号不得切换或省略。DIY 仅返回 observed / uncertain / manual / blocked。只有协调者独立查证作业号与依据后可报 running。观察不会自动关闭尝试。不同来源的时间不可信时先人工核对。
 3. `resolve --attempt 原尝试号 --outcome success|failed|not_sent --evidence 独立证据`，已知作业号必须另带 `--job 原作业号`。success 须核实实际结果；failed 表示确认结束且失败；not_sent 只用于明确未发出且无作业号。未知不能 resolve。失败后须先排错并获准新尝试。相同阶段、目标和输入成功后不得再提交。不要通过换标识规避检查。
+
+## 桌面让行和人工交接（2.1）
+
+- `check` 的 `engine` 表示当前引擎，`desktop` 是运行级偏好与最近让行记录（未设置为 null），不是许可或实时空闲证明。`desktop --mode auto|background|exclusive|locked --reason ready|busy|unknown|conflict|user|away --next-step 恢复条件` 不改变阶段、业务下一步或未决尝试。仅在状态变化时记录。`conflicts` 按连续冲突累计，成功恢复后记 ready；`cooldown_until` 保留最近冲突后 120 秒的 UTC 截止时间，不因改记 busy 而遗失；冷却期间不得用 ready 提前解锁。连续两次冲突须明确交还。用户停止桌面时记 locked；退出 locked 或首次进入 exclusive 必须有用户明确交还并带 `--handback`。该参数只记协调者声明，不能验证授权。等待不创建定时器。
+- 交付人工操作内容**之前**用 `reserve --manual` 加原三个参数并回读 `pending.manual=true`。已登记尝试转人工时复用原身份写 `manual` 回执，写入前先确认不会导致重复操作。后续观察不清除该标志。不要存粘贴正文、剪贴板、原始窗口信息或凭据。
+- 交接后只查原操作，不自动输入或补回车。明确撤回交接、确认未执行且无残留输入或作业号时，方可用 `resolve --outcome not_sent --withdrawn` 加原尝试号和证据；未知继续待核。独立核实成功或失败沿用原流程。交接中的计划不可用旧版引擎写入。
 
 ## 兼容与冲突
 

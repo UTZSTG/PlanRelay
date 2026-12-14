@@ -50,6 +50,53 @@ class Workflow(unittest.TestCase):
                 'event_id': 'e1', 'observed_at': datetime.now(timezone.utc).isoformat(),
                 'effect': 'running', 'window': None, 'job_id': 'j1', 'evidence': 'log:2', 'next_check': None}
 
+    def test_desktop_wait_and_control(self):
+        self.assertIsNone(self.init()['desktop'])
+        def record(mode, *extra, status='saved'):
+            return self.call('desktop', '--mode', mode, '--reason', 'conflict',
+                             '--next-step', 'wait for handback', *extra, status=status)
+        self.assertIsNone(record('auto')['pending'])
+        self.assertEqual(record('locked')['desktop']['conflicts'], 2)
+        self.call('pause')
+        self.assertEqual(self.call('resume')['desktop']['mode'], 'locked')
+        record('auto', status='handback_required')
+        record('auto', '--handback')
+        record('exclusive', status='handback_required')
+        self.assertEqual(record('exclusive', '--handback')['desktop']['mode'], 'exclusive')
+
+    def test_conflict_cooldown_survives_busy(self):
+        self.init()
+        opts = ('--mode', 'auto', '--next-step', 'wait', '--reason')
+        first = self.call('desktop', *opts, 'conflict')['desktop']
+        until = first['cooldown_until']
+        delta = datetime.fromisoformat(until) - datetime.fromisoformat(first['observed_at'])
+        self.assertEqual(delta.total_seconds(), 120)
+        self.assertEqual(self.call('desktop', *opts, 'busy')['desktop']['cooldown_until'], until)
+        self.call('desktop', *opts, 'ready', status='desktop_cooling')
+
+    def test_manual_handoff_survives_observation(self):
+        self.init()
+        p = self.call('reserve', '--attempt', 'a', '--target', 'lab', '--input-version', 'v1', '--manual')['pending']
+        self.assertTrue(p['manual'])
+        event = dict(self.event(p), effect='observed', job_id=None)
+        self.call('receipt', stdin=json.dumps(event))
+        self.call('desktop', '--mode', 'auto', '--reason', 'ready', '--next-step', 'verify')
+        self.assertTrue(self.call('check', status='verified')['pending']['manual'])
+        self.reserve('b', status='submission_pending')
+        opts = ('--attempt', 'a', '--outcome', 'not_sent', '--evidence', 'cancelled and checked')
+        self.call('resolve', *opts, status='manual_withdrawal_required')
+        self.call('resolve', *opts, '--withdrawn')
+        self.reserve('b')
+
+    def test_manual_receipt_then_verified_job(self):
+        self.init()
+        p = self.reserve()['pending']
+        event = dict(self.event(p), effect='manual', job_id=None)
+        self.assertTrue(self.call('receipt', stdin=json.dumps(event))['pending']['manual'])
+        self.call('receipt', stdin=json.dumps(dict(self.event(p), event_id='e2')))
+        self.call('resolve', '--attempt', 'a', '--outcome', 'success', '--job', 'j1', '--evidence', 'exit 0')
+        self.reserve('b', status='already_submitted')
+
     def test_independent_end_to_end(self):
         self.init()
         self.call('note', '--note', 'ready', '--next-step', 'check output')
