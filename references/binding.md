@@ -1,7 +1,27 @@
-# 绑定与交接
+# 操作协议 · 2.0
 
-- `ambiguous`：需要用户或已确认的项目上下文指定唯一 PLAN_ID。`invalid_selector`、`unresolved`、`binding_changed`：停止本次恢复，不采用最近计划、根目录替代品或改写共享指针。`missing_plan`：只在确定是新任务且获准时，由规划流程按原生初始化约定创建，再重新检查。`missing_file`、`invalid_format`：交给计划所有者处理，不覆盖。
-- `attestation_missing`、`attestation_mismatch`、`unsupported_mode`、`unsafe_path` 或工具异常：停止相关计划写入和提交，核对计划归属与已有模式。不要删除、覆盖、自动重签或关闭校验。已签计划任何合法修改也可能使签名失效；修改前明确复核和重新校验流程，未获准时不改签名覆盖的内容。SHA-256 一致不能证明人工批准。
-- Legacy 按原来的三文件管理。Autonomous / Gated 遵守原有 ledger 与校验约定；有效进展才按原生 `ledger-append.ps1` 接口追加相应事件。不以无变化轮询制造进展，不动 `.mode`、`.active_plan`、计数器或 Hooks。门控、原生目标和定时唤醒不是同一种机制。
-- 决策或写入前比较绑定与已读快照；目录变化停止，内容变化先重读并合并，不覆盖其他写入。项目内只由一个协调者更新共享计划。目录身份相同仍须核对对话、运行、步骤、目标环境和输入版本。来自旧运行、多个写入者或来源不明的回执只供核查。
-- 本脚本不创建、修改或锁定计划，不读取历史，不验证作业成功，不执行计划里的命令。若真实路径不便公开，只向用户显示项目简称和计划 ID。
+在目标项目根运行 `python -I -B -X utf8 <已安装的 relay.py 绝对路径> <动作> [选项]`。默认项目根为当前目录，显式 `--root`（绝对路径）优先于 `PWF_PLAN_ROOT`，`--plan` 优先于 `PLAN_ID`。先确认选择器指向预期项目。命名计划在 `.planning/<ID>`，ID 以字母或数字开头，仅用 ASCII 字母、数字、下划线、短横线，最长 80 字符。多个命名计划必须指定 ID。根计划与命名计划并存且无有效指针时拒绝猜测；不写活动指针。不要将项目文件夹当作技能安装目录。
+
+## 创建、检查、写入
+
+- `init --goal 目标 --phase 阶段一 --phase 阶段二`：用户授权后在新位置初始化，阶段标题要含验收标准。返回 `saved`。每个计划只有一个 `run_id`，收尾后新任务用新 ID。
+- `check [--binding 已知绑定]`：只读。退出码 0 且 `status=verified` 才继续。核对 `directory`、`plan_id`、`binding`、`mode`、`writable`、`sha256`。只有 `mode=relay` 可写；还需核对 `run_id`、`revision`、`state`、`step`、`next_step`、`pending` 和三份文件。`check` 不会自动修复或认定任务成功。
+- **所有后续变更**都须携带相同选择器和 `--binding 目录摘要 --run 运行号 --revision 已读版本号`。仅退出码 0 且 `saved` 成功；每次用返回的新版本，恢复或提交前重新检查。不把过期命令换成最新版本盲目重放。`state` 为 active / paused / stopped / completed。`pause`、`resume`、`stop` 依用户指示执行；暂停后只允许明确恢复或停止，终态不重开。停止保留未决事实，不取消外部作业。
+- `note --note 摘要 [--next-step 下一步]`、`finding --note 发现`：追加带 UTC 时间的非敏感单行文字，单字段不超过 2000 字符。运行范围、对话简称、首报、目标与调度状态使用 note；不要保存敏感数据。
+- `accept --evidence 证据摘要`：验收当前阶段并切换下一阶段；末阶段完成后封闭运行。未决尝试、最近尝试失败或无证据则拒绝。程序不能判断证据真伪，须另行核实业务结果和范围。
+
+## 单次提交与回执
+
+1. 预检已获授权且未执行，`reserve --attempt 唯一尝试号 --target 目标环境 --input-version 输入版本`。成功后用 `check` 回读 `pending`，确认身份未变，重新观察后在本次连续操作内仅发送一次。只有一个未决槽；等待时可以追加独立发现与进度，但不能并发提交。断线、回调或结果不明永远先查证。
+2. `receipt` 从标准输入读取一个 UTF-8 JSON 对象（不要通过命令行传原始回执）。必须恰好提供下面 13 个键，前六项逐项等于 `pending` 中的字符串：
+
+`binding, run_id, step, target, input_version, attempt_id, event_id, observed_at, window, effect, job_id, evidence, next_check`
+
+`event_id` 在运行内唯一，重送保持原号。`observed_at` 使用带时区的 ISO 8601 时间，不早于登记或前次观察。`window`、`job_id`、`evidence`、`next_check` 为非敏感单行摘要或 null。已知作业号不得切换或省略。DIY 仅返回 observed / uncertain / manual / blocked。只有协调者独立查证作业号与依据后可报 running。观察不会自动关闭尝试。不同来源的时间不可信时先人工核对。
+3. `resolve --attempt 原尝试号 --outcome success|failed|not_sent --evidence 独立证据`，已知作业号必须另带 `--job 原作业号`。success 须核实实际结果；failed 表示确认结束且失败；not_sent 只用于明确未发出且无作业号。未知不能 resolve。失败后须先排错并获准新尝试。相同阶段、目标和输入成功后不得再提交。不要通过换标识规避检查。
+
+## 兼容与冲突
+
+- 旧计划仅检查 `task_plan.md`、`progress.md`、`findings.md`，英文 `### Phase 1: …` 与 `- **Status:** pending` / `in_progress` / `complete`，以及已有 `.mode` 和摘要（根 `.plan-attestation`，命名目录 `.attestation`）。不是原版全部规则的复刻。无有效摘要的 gated / autonomous 计划拒绝读取为有效计划。不得自动转写、重签或关闭门控。需要继续时先结清原任务，获明确同意后将剩余工作整理为新命名计划，保留原文件，不继承授权。
+- `.plan-relay.json` 是新计划的权威状态，三份 Markdown 由它生成。状态先原子替换，随后逐份刷新视图。`repair_needed` 仅表示视图仍等于上一版；核对运行、绑定、版本及原始证据，获准后调用 `repair`。它不会重发作业。`file_conflict`、状态损坏、绑定变更或其他异常时停写并保留现场，不以删除文件或强制重建解决。`.plan-relay.lock` 防止合作写入者并发更新；`busy` 先查占用，异常遗留锁须计划所有者确认后处理。
+- 本地摘要、版本和锁不是身份认证，也不能约束外部程序、网络存储与界面动作。不要同时用其他工具编辑，备份时保留整个计划目录。没有跨系统的恰好一次保证。

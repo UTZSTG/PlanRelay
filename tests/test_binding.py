@@ -1,6 +1,6 @@
 # Copyright (c) 2026 UTZSTG
 # SPDX-License-Identifier: GPL-3.0-only
-"""Run the real, installed PWF helpers on disposable plans (PowerShell 7.2+)."""
+"""Check the PowerShell compatibility entry point against disposable plans."""
 import hashlib
 import json
 import os
@@ -11,7 +11,6 @@ import tempfile
 import unittest
 
 BRIDGE = Path(__file__).resolve().parents[1]
-PWF = Path(os.environ.get('PWF_SKILL_DIR', BRIDGE.parent / 'planning-with-files'))
 PS = os.environ.get('BRIDGE_PWSH') or shutil.which('pwsh')
 
 
@@ -35,8 +34,6 @@ class Binding(unittest.TestCase):
     def check(self, expected, selector='', binding=''):
         env = dict(os.environ, PWF_PLAN_ROOT=str(self.root), PLAN_ID=selector)
         cmd = [PS, '-NoProfile', '-NonInteractive', '-File', str(BRIDGE / 'scripts/check-plan.ps1')]
-        if 'PWF_SKILL_DIR' in os.environ:
-            cmd += ['-PlanningSkill', str(PWF)]
         if binding:
             cmd += ['-ExpectedBinding', binding]
         before = self.snapshot()

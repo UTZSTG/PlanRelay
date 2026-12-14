@@ -1,63 +1,55 @@
 # PlanRelay · 计划接力
 
-**继续任务前，先确认接手的是哪一份计划。** PlanRelay 是一个面向 Windows 的只读 Codex Skill。它调用已安装的 [planning-with-files](https://github.com/OthmanAdi/planning-with-files)，核对计划目录、文件格式及已有的摘要记录，帮助你在中断或切换项目后避免接错任务。
+**独立的文件化规划 Skill，适用于需要中断、恢复和分阶段验收的 Codex 任务。** 从创建计划到记录提交和验收，全程使用本地 Python 标准库。无需安装 `planning-with-files`、无人值守技能或桌面插件。
 
-**调用名** `$plan-relay` · **版本** `1.0.0` · **环境** Windows / PowerShell 7.2+
+`$plan-relay` · **2.0.0** · Python 3.10+ · [GPL-3.0-only](LICENSE)
 
-## 安装
+## 安装与调用
 
-先按上游说明安装 `planning-with-files`（验证基线 v3.28.0），再将本仓库克隆到它的同级目录。使用默认 Codex 目录时，在 PowerShell 运行：
+Windows PowerShell 示例（默认 Codex 目录）：
 
 ```powershell
 git clone https://github.com/UTZSTG/PlanRelay.git "$env:USERPROFILE/.codex/skills/plan-relay"
 ```
 
-自定义安装时，请保留文件夹名 `plan-relay`。如果已有同名目录，先核对本地改动，不要直接覆盖。打开目标项目，在新对话中选择 **PlanRelay · 计划接力**。
-
-## 使用
+已有 1.x 用户先备份并核对本地改动；使用 Git 安装且工作区干净时可在技能目录快进更新。2.0 不再需要原版脚本，不再接受 `-PlanningSkill`。在目标项目打开新对话：
 
 ```text
-$plan-relay 只读检查当前计划，列出未决提交和恢复前还需要确认的事项。
+$plan-relay 为当前项目创建名为 report 的计划。先检查输入文件，再汇总并复核结果。每个阶段写清验收标准。
+$plan-relay 只读检查 report，列出当前阶段、未决提交和下一步。
 ```
 
-例如，昨天的任务在等待计算结果，今天项目里又多了一份计划。PlanRelay 不会凭修改时间猜测该继续哪一份。若有多个候选，请先确认正确的 `PLAN_ID`。即使计划匹配，也应查看原任务编号和回执后再决定是否继续。
+单独调用默认只读。`task_plan.md` 展示目标、阶段、验收证据和唯一下一步；`progress.md` 保存操作记录；`findings.md` 保存发现。**请用引擎更新，不要手改这些视图。** 备份时一并保存 `.plan-relay.json`，其中有运行号、版本、回执和未决尝试。不要把含项目隐私的计划目录提交到公开仓库。
 
-### 从 PowerShell 检查
+## 在空白项目中试用
 
-在目标项目根目录执行。若设置了 `PWF_PLAN_ROOT` 或 `PLAN_ID`，先确认它们指向本次项目和计划。
+以下示例会创建 `.planning/demo`，不执行任何业务任务。先确认当前目录及 `PWF_PLAN_ROOT` 设置，已有同名计划不会被覆盖。
 
 ```powershell
-$check = "$env:USERPROFILE/.codex/skills/plan-relay/scripts/check-plan.ps1"
-$first = & $check | ConvertFrom-Json
-if ($LASTEXITCODE -ne 0 -or $first.status -ne 'verified') { throw "检查未通过：$($first.status)" }
-$first | Select-Object plan_id, mode, attested, binding, sha256
-
-# 在同一会话中复查：若换了目录，拒绝继续。
-& $check -ExpectedBinding $first.binding
+$cli = "$env:USERPROFILE/.codex/skills/plan-relay/scripts/relay.py"
+python -I -B -X utf8 $cli init --root "$PWD" --plan demo --goal '核对报告' --phase '校验输入及行数' --phase '复核总计'
+if ($LASTEXITCODE -ne 0) { throw '未创建新计划，请核对目录' }
+$p = python -I -B -X utf8 $cli check --root "$PWD" --plan demo | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0 -or $p.status -ne 'verified' -or !$p.writable) { throw '计划不可写' }
+python -I -B -X utf8 $cli note --root "$PWD" --plan demo --binding $p.binding --run $p.run_id --revision $p.revision --note '已列出待核项目' --next-step '比对行数'
 ```
 
-只有退出码为 `0` 且 `status` 为 `verified` 才表示脚本检查通过。`binding` 标识目录；`sha256` 标识当时的 `task_plan.md` 内容。两者都不是用户授权、互斥锁或作业成功的证据。原始 JSON 含本地路径，分享前请脱敏。
+每次成功写入后使用新版本。`reserve` 先保存提交意图，`receipt` 登记观察，`resolve` 在独立核实后结束尝试，`accept` 才推进阶段。断线后先 `check`：存在 `pending` 时查原作业，不重发。程序会拒绝重复事件、过期写入、错误作业号和未决提交下的阶段验收。证据是否真实仍需协调者判断。
 
-| 结果 | 建议 |
-| --- | --- |
-| `ambiguous` / `unresolved` | 核对候选计划与活动指针，不自动切换。 |
-| `binding_changed` | 暂停恢复，检查是否切换了项目或计划。 |
-| `missing_file` / `invalid_format` | 请计划所有者检查三份规划文件和阶段格式。 |
-| `attestation_missing` / `attestation_mismatch` | 复核原计划和摘要，不自动重签。 |
+完整命令、回执字段、暂停恢复与冲突处理见[操作协议](references/binding.md)，技能入口见 [SKILL.md](SKILL.md)。
 
-## 协作边界
+## 兼容与协作
 
-PlanRelay 可以独立使用，不依赖桌面插件。脚本只核对文件和绑定；Skill 再结合 `task_plan.md`、`progress.md` 和 `findings.md` 说明恢复条件。它不写计划、不自动提交任务，也不创建目标或定时唤醒。与支持 PlanRelay 的 [unattended-progress](https://github.com/UTZSTG/unattended-progress) 搭配时，由后者管理进度和验收。详见[技能入口](SKILL.md)和[交接规则](references/binding.md)。
-
-## 测试
-
-同级安装后，在本仓库根目录使用 Python 3 和 `pwsh` 执行：
+- 旧三文件计划由本项目独立解析，只读检查常用阶段格式和已有摘要。不会修改原版计划、重签或调用上游脚本。已有任务先核对原作业，另建新计划需要明确授权。
+- 与 [unattended-progress](https://github.com/UTZSTG/unattended-progress) 配合时，由值守协调执行、监控和验收；PlanRelay 管理状态，不会自行唤醒 Codex、点击桌面或执行项目命令。
+- Windows 用户可继续用 PowerShell 7.2+ `scripts/check-plan.ps1` 做只读检查。测试使用 Python 3.10+ 和 `pwsh`，在仓库根目录运行：
 
 ```powershell
-python -B -X utf8 tests/test_binding.py -v
+python -B -X utf8 -m unittest discover -s tests -v
 ```
 
-测试调用本机已安装的规划脚本，在临时目录构造计划，并比较检查前后的文件内容。它不启动桌面操作或调度。
+独立流程测试只复制 `relay.py`，使用隔离 Python 和空的子进程搜索路径；兼容测试在临时目录检查旧格式与摘要。
+
 
 ## 许可证 / License
 
@@ -69,6 +61,6 @@ PlanRelay is free software licensed under the GNU General Public License, versio
 
 ## 鸣谢 / Acknowledgements
 
-感谢 [Ahmad Othman Ammar Adi（@OthmanAdi）](https://github.com/OthmanAdi) 和 [planning-with-files](https://github.com/OthmanAdi/planning-with-files) 的贡献者。上游项目采用 [MIT 许可](https://github.com/OthmanAdi/planning-with-files/blob/v3.28.0/LICENSE)，Copyright (c) 2026 Ahmad Adi，详见[上游引用信息](https://github.com/OthmanAdi/planning-with-files/blob/v3.28.0/CITATION.cff)。PlanRelay 是独立的非官方集成，不捆绑上游源码；上述许可说明仅针对上游项目。
+感谢 [Ahmad Othman Ammar Adi（@OthmanAdi）](https://github.com/OthmanAdi) 和 [planning-with-files](https://github.com/OthmanAdi/planning-with-files) 的贡献者。上游项目采用 [MIT 许可](https://github.com/OthmanAdi/planning-with-files/blob/v3.28.0/LICENSE)，Copyright (c) 2026 Ahmad Adi，详见[上游引用信息](https://github.com/OthmanAdi/planning-with-files/blob/v3.28.0/CITATION.cff)。PlanRelay 的文件化规划设计受到该项目启发。2.0 独立实现，不调用、不捆绑上游源码；MIT 许可仅针对上游项目。
 
-Thanks to Ahmad Othman Ammar Adi and the contributors to `planning-with-files`. PlanRelay is an independent, unofficial integration. It calls the separately installed upstream tools without bundling or modifying their source.
+Thanks to Ahmad Othman Ammar Adi and the contributors to `planning-with-files`. PlanRelay is an independent, unofficial integration. Version 2 implements its own planning engine and does not require or bundle upstream code.

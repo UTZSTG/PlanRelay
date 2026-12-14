@@ -1,6 +1,6 @@
 interface:
   display_name: "PlanRelay · 计划接力"
-  short_description: "核对项目计划与未决回执，协调无人值守推进和按需桌面操作"
+  short_description: "独立管理文件化计划、未决回执、中断恢复与阶段验收"
   default_prompt: "$plan-relay 只读检查当前项目计划、未决提交和恢复条件，不启动值守。"
 
 policy:
