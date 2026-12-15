@@ -4,4 +4,4 @@ interface:
   default_prompt: "$plan-relay 只读检查当前项目计划、未决提交和恢复条件，不启动值守。"
 
 policy:
-  allow_implicit_invocation: false
+  allow_implicit_invocation: true

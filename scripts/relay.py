@@ -15,6 +15,9 @@ import uuid
 
 STATE = '.plan-relay.json'
 VIEWS = ('task_plan.md', 'progress.md', 'findings.md')
+PROBE_ERRORS = {'not_input_desktop', 'desktop_unverified', 'unsupported_platform',
+                'no_foreground', 'input_unavailable', 'ambiguous_time', 'probe_error',
+                'slot_unavailable', 'lease_unavailable', 'unspecified'}
 IDENTITY = ('binding', 'run_id', 'step', 'target', 'input_version', 'attempt_id')
 RECEIPT = set(IDENTITY) | {'event_id', 'observed_at', 'window', 'effect', 'job_id', 'evidence', 'next_check'}
 
@@ -172,7 +175,51 @@ def summary(s):
                 revision=s['revision'], state=s['state'], goal=s['goal'], next_step=s['next'],
                 step=None if s['state'] == 'completed' else str(s['index'] + 1),
                 total=len(s['phases']), pending=s['pending'], last=s['log'][-1],
-                desktop=s.get('desktop'), engine='2.1.0')
+                desktop=s.get('desktop'), engine='2.4.0', handoff=s.get('handoff'),
+                phase=s['phases'][s['index']] if s['state'] != 'completed' else None)
+
+
+def closeout(a, folder, s, blobs):
+    # Separate evidence only: the terminal state, revision and views stay immutable.
+    require(s['state'] in ('completed', 'stopped'), 'not_terminal')
+    require(re.fullmatch('[0-9a-f]{32}', s['run_id']), 'invalid_state')
+    path = folder / ('closeout-' + s['run_id'] + '.json')
+    identity = dict(binding=s['binding'], run_id=s['run_id'], revision=s['revision'],
+                    state=s['state'], phases=len(s['phases']), accepted=s['index'],
+                    closed_at=s['log'][-1].split()[1], state_sha256=digest(blobs[STATE]))
+    goals = ('released', 'retained', 'none', 'unknown')
+    schedules = ('deleted', 'none', 'cleanup_pending', 'unknown')
+    original = None
+    events = []
+    if exists(path):
+        require(path.is_file(), 'invalid_closeout')
+        original = path.read_bytes()
+        try:
+            record = json.loads(original)
+        except ValueError:
+            raise Refusal('invalid_closeout')
+        require(isinstance(record, dict) and record.get('plan') == identity, 'invalid_closeout')
+        require(record.pop('checksum', None) == state_hash(record), 'invalid_closeout')
+        events = record.get('events')
+        require(isinstance(events, list) and events and record == dict(plan=identity, events=events),
+                'invalid_closeout')
+        for row in events:
+            require(isinstance(row, dict) and set(row) == {'at', 'goal_status', 'schedule_status', 'evidence'}
+                    and row['goal_status'] in goals and row['schedule_status'] in schedules
+                    and isinstance(row['at'], str) and isinstance(row['evidence'], str), 'invalid_closeout')
+    if a.action == 'closeout':
+        require(a.after == len(events), 'closeout_conflict')
+        require(a.goal_status in goals and a.schedule_status in schedules, 'invalid_closeout')
+        events.append(dict(at=datetime.now(timezone.utc).isoformat(), goal_status=a.goal_status,
+                           schedule_status=a.schedule_status, evidence=text(a.evidence)))
+        require(snapshot(folder) == blobs and (path.read_bytes() if exists(path) else None) == original,
+                'file_conflict')
+        record = dict(plan=identity, events=events)
+        record['checksum'] = state_hash(record)
+        data = json.dumps(record, ensure_ascii=False, indent=2).encode()
+        atomic(path, data)
+        require(path.read_bytes() == data, 'file_conflict')
+    return dict(count=len(events), last=events[-1] if events else None)
 
 
 def start(a):
@@ -225,6 +272,25 @@ def update(s, binding, a, now):
         require(a.mode in ('auto', 'background', 'exclusive', 'locked'), 'invalid_mode')
         require(a.reason in ('ready', 'busy', 'unknown', 'conflict', 'user', 'away'), 'invalid_reason')
         prior = s.get('desktop') or {}
+        if a.coordinated:
+            if a.reason == 'conflict':
+                require(a.mode == 'locked' and not a.handback, 'lock_required')
+            if prior.get('mode') == 'locked' or prior.get('conflicts', 0):
+                if a.mode != 'locked' or a.reason == 'ready' or a.handback:
+                    require(a.handback, 'handback_required')
+                    deadline = prior.get('cooldown_until')
+                    require(not deadline or datetime.fromisoformat(now) >= datetime.fromisoformat(deadline),
+                            'desktop_cooling')
+        failures = prior.get('probe_failures', 0)
+        reliable = prior.get('last_reliable')
+        error = prior.get('probe_error')
+        if a.reason == 'unknown':
+            error = a.probe_error if a.probe_error is not None else 'unspecified'
+            require(error in PROBE_ERRORS, 'invalid_probe_error')
+            failures += 1
+        elif a.reason in ('busy', 'ready'):
+            failures, error = 0, None
+            reliable = dict(reason=a.reason, mode=a.mode, observed_at=now)
         if prior.get('mode') == 'locked' and a.mode != 'locked':
             require(a.handback, 'handback_required')
         if a.mode == 'exclusive' and prior.get('mode') != 'exclusive':
@@ -240,6 +306,7 @@ def update(s, binding, a, now):
         elif a.handback or a.reason == 'ready':
             conflicts = 0
         s['desktop'] = dict(mode=a.mode, reason=a.reason, conflicts=conflicts,
+                            probe_error=error, probe_failures=failures, last_reliable=reliable,
                             observed_at=now, cooldown_until=deadline, next_check=text(a.next_step))
         return json.dumps(s['desktop'], ensure_ascii=False)
     if op == 'receipt':
@@ -258,6 +325,14 @@ def update(s, binding, a, now):
         s['last_outcome'] = a.outcome
         return f'{p["attempt_id"]} {a.outcome}: {evidence}'
     require(not s['pending'], 'submission_pending')
+    handoff = s.get('handoff')
+    if op == 'handoff':
+        require(handoff and handoff['step'] == str(s['index'] + 1), 'no_handoff')
+        transitions = {'prepared': ('creating', 'fallback'), 'creating': ('active', 'fallback')}
+        require(a.outcome in transitions.get(handoff['status'], ()), 'invalid_transition')
+        handoff.update(status=a.outcome, evidence=text(a.evidence))
+        return json.dumps(handoff, ensure_ascii=False)
+    require(not handoff or handoff['status'] in ('active', 'fallback'), 'handoff_pending')
     if op == 'reserve':
         attempt = text(a.attempt)
         require(attempt not in s['attempts'], 'duplicate_attempt')
@@ -273,6 +348,11 @@ def update(s, binding, a, now):
     require(op == 'accept', 'invalid_action')
     require(s.get('last_outcome') not in ('failed', 'not_sent'), 'unsuccessful_attempt')
     evidence = text(a.evidence)
+    # Save acceptance and the next goal intent together, before closing the old goal.
+    s.pop('handoff', None)
+    if a.handoff is not None:
+        require(s['index'] + 1 < len(s['phases']), 'no_next_phase')
+        s['handoff'] = dict(status='prepared', previous=text(a.handoff), step=str(s['index'] + 2))
     s['accepted'].append(evidence)
     s['index'] += 1
     s.pop('last_outcome', None)
@@ -280,6 +360,8 @@ def update(s, binding, a, now):
         s.update(state='completed', next='Complete')
     else:
         s['next'] = s['phases'][s['index']]
+    if s.get('handoff'):
+        return evidence + ' → ' + json.dumps(s['handoff'], ensure_ascii=False)
     return evidence
 
 
@@ -295,6 +377,7 @@ def execute(a, folder, pin):
         require(pin or VIEWS[0] in blobs, 'missing_plan')
         require(all(n in blobs for n in VIEWS), 'missing_file')
         require(a.action == 'check', 'read_only')
+        require(a.run is None, 'wrong_run')
         return dict(base, status='verified', sha256=digest(blobs[VIEWS[0]]),
                     **legacy(folder, pin, blobs[VIEWS[0]]))
     else:
@@ -312,8 +395,10 @@ def execute(a, folder, pin):
             require(p['binding'] == binding and p['run_id'] == s['run_id']
                     and p['step'] == str(s['index']+1) and p['attempt_id'] in s['attempts'],
                     'invalid_state')
+        if a.run is not None:
+            require(a.run == s['run_id'], 'wrong_run')
         if a.action != 'check':
-            require(a.binding and a.run == s['run_id'], 'wrong_run')
+            require(a.binding and a.run, 'wrong_run')
             require(a.revision == s['revision'], 'revision_conflict')
         try:
             check_views(s, blobs, a.action == 'repair')
@@ -321,8 +406,12 @@ def execute(a, folder, pin):
             if str(e) == 'repair_needed':
                 return dict(base, status='repair_needed', run_id=s['run_id'], revision=s['revision'])
             raise
-        if a.action == 'check':
-            return dict(base, status='verified', sha256=digest(blobs[VIEWS[0]]), **summary(s))
+        if a.action in ('check', 'closeout'):
+            result = dict(base, status='saved' if a.action == 'closeout' else 'verified',
+                          sha256=digest(blobs[VIEWS[0]]), **summary(s))
+            if a.action == 'closeout' or s['state'] in ('completed', 'stopped'):
+                result['closeout'] = closeout(a, folder, s, blobs)
+            return result
     if a.action != 'repair':
         now = datetime.now(timezone.utc).isoformat()
         detail = s['goal'] if a.action == 'init' else update(s, binding, a, now)
@@ -343,17 +432,28 @@ def execute(a, folder, pin):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices='init check note finding desktop reserve receipt resolve accept pause resume stop repair'.split())
+    parser.add_argument('action', choices='init check note finding desktop reserve receipt resolve accept handoff pause resume stop repair closeout'.split())
+    parser.add_argument('--handoff')
+    parser.add_argument('--coordinated', action='store_true')
+    parser.add_argument('--after', type=int)
+    parser.add_argument('--goal-status')
+    parser.add_argument('--schedule-status')
     for opt in 'root plan binding run goal note next-step attempt target input-version evidence job outcome'.split():
         parser.add_argument('--' + opt)
     parser.add_argument('--mode')
     parser.add_argument('--reason')
+    parser.add_argument('--probe-error')
     parser.add_argument('--handback', action='store_true')
     parser.add_argument('--manual', action='store_true')
     parser.add_argument('--withdrawn', action='store_true')
     parser.add_argument('--revision', type=int)
     parser.add_argument('--phase', action='append')
     a = parser.parse_args()
+    require(not a.coordinated or a.action == 'desktop', 'invalid_action')
+    require(a.action == 'closeout' or (a.after is None and a.goal_status is None and a.schedule_status is None),
+            'invalid_action')
+    require(a.probe_error is None or (a.action == 'desktop' and a.reason == 'unknown'), 'invalid_action')
+    require(a.handoff is None or a.action == 'accept', 'invalid_action')
     require(not a.manual or a.action == 'reserve', 'invalid_action')
     require(not a.withdrawn or (a.action == 'resolve' and a.outcome == 'not_sent'), 'invalid_action')
     require(not (a.mode or a.reason or a.handback) or a.action == 'desktop', 'invalid_action')
