@@ -50,6 +50,80 @@ class Workflow(unittest.TestCase):
                 'event_id': 'e1', 'observed_at': datetime.now(timezone.utc).isoformat(),
                 'effect': 'running', 'window': None, 'job_id': 'j1', 'evidence': 'log:2', 'next_check': None}
 
+    def test_yield_requires_independent_review_and_preserves_pending(self):
+        self.init()
+        opts = ('--coordinated', '--mode', 'auto', '--next-step', 'verify', '--reason')
+        self.call('desktop', *opts, 'esc_exit', '--handback', status='invalid_action')
+        temp = self.call('desktop', *opts, 'esc_exit')['desktop']
+        self.assertEqual(temp['conflicts'], 0)
+        self.call('desktop', *opts, 'ready', status='independent_step_required')
+        self.call('desktop', *opts, 'ready', '--independent', status='desktop_cooling')
+        self.call('pause')
+        self.assertEqual(self.call('resume')['desktop'], temp)
+        pending = self.reserve()['pending']
+        self.call('desktop', *opts, 'ready', '--independent', status='submission_pending')
+        locked = self.call('desktop', '--coordinated', '--mode', 'locked', '--reason', 'user', '--next-step', 'stop')
+        self.assertEqual(locked['desktop']['cooldown_until'], temp['cooldown_until'])
+        self.assertEqual(locked['pending'], pending)
+        self.call('desktop', *opts, 'window_switch', status='desktop_review')
+        self.call('desktop', *opts, 'ready', '--independent', status='desktop_review')
+
+    def test_yield_boundary_with_simulated_clock(self):
+        import runpy
+        from argparse import Namespace
+        from datetime import timedelta
+        module = runpy.run_path(str(self.cli))
+        start = datetime.now(timezone.utc)
+        for cause in ('window_switch', 'esc_exit'):
+            state = dict(state='active', pending=None)
+            args = Namespace(action='desktop', mode='auto', reason=cause, coordinated=True,
+                             handback=False, task_authorized=False, independent=False, next_step='next')
+            def write(seconds):
+                module['update'](state, 'test', args, (start + timedelta(seconds=seconds)).isoformat())
+            write(0)
+            args.independent, args.reason = True, 'ready'
+            with self.assertRaisesRegex(module['Refusal'], 'desktop_cooling'):
+                write(119)
+            write(120)
+            self.assertEqual(state['desktop']['mode'], 'auto')
+            args.independent, args.task_authorized, args.mode = False, True, 'exclusive'
+            write(121)
+            self.assertEqual(state['desktop']['source'], 'task')
+
+    def test_task_is_not_a_handback(self):
+        self.init()
+        opts = ('--mode', 'exclusive', '--reason', 'ready', '--next-step', 'verify')
+        self.call('desktop', *opts, '--task-authorized', status='invalid_action')
+        flags = (*opts, '--coordinated', '--task-authorized')
+        self.call('desktop', *flags, '--handback', status='invalid_action')
+        self.assertEqual(self.call('desktop', *flags)['desktop']['source'], 'task')
+        self.call('desktop', '--coordinated', '--mode', 'auto', '--reason', 'busy', '--next-step', 'wait')
+        self.assertEqual(self.call('desktop', *flags)['desktop']['mode'], 'exclusive')
+        for reason in ('user', 'conflict'):
+            self.call('desktop', '--coordinated', '--mode', 'locked', '--reason', reason, '--next-step', 'wait')
+            self.call('pause')
+            self.call('resume')
+            self.call('desktop', *flags, status='handback_required')
+            if reason == 'user':
+                self.call('desktop', *opts, '--coordinated', '--handback')
+            else:
+                self.call('desktop', *opts, '--coordinated', '--handback', status='desktop_cooling')
+
+    def test_task_respects_pending_and_background(self):
+        self.init()
+        opts = ('--mode', 'exclusive', '--reason', 'ready', '--next-step', 'verify',
+                '--coordinated', '--task-authorized')
+        self.call('desktop', '--mode', 'background', '--reason', 'user', '--next-step', 'wait')
+        self.call('desktop', *opts, status='handback_required')
+        self.reserve()  # A pending submission always takes priority.
+        self.call('desktop', *opts, status='submission_pending')
+
+    def test_task_respects_pending_handoff(self):
+        self.init()
+        self.call('accept', '--handoff', 'previous', '--evidence', 'checked')
+        self.call('desktop', '--mode', 'exclusive', '--reason', 'ready', '--next-step', 'verify',
+                  '--coordinated', '--task-authorized', status='handoff_pending')
+
     def test_closeout_is_separate_and_revision_bound(self):
         self.init()
         opts = ('--goal-status', 'released', '--schedule-status', 'none', '--after', '0',
@@ -363,10 +437,120 @@ class Workflow(unittest.TestCase):
         self.assertIn('submission_pending', path.read_text('utf8'))
         self.reserve('b', status='submission_pending')
 
+    @staticmethod
+    def selector(plan):
+        return ['--plan', plan['plan_id'] or '@root', '--binding', plan['binding'],
+                '--run', plan['run_id'], '--revision', str(plan['revision'])]
+
+    def link(self, parent, child, status='saved'):
+        return self.call('link', '--child', child['plan_id'], '--child-binding', child['binding'],
+                         '--child-run', child['run_id'], '--child-revision', str(child['revision']),
+                         args=self.selector(parent), status=status)
+
+    def test_project_bidirectional_recovery_and_rollup(self):
+        parent = self.init('--plan', 'project')
+        first = self.init('--plan', 'first')
+        second = self.init('--plan', 'second')
+        self.init('--plan', 'unrelated')
+        self.link(parent, first)
+        self.link(parent, second)
+        def snapshot():
+            return {f: f.read_bytes() for f in self.project.rglob('*') if f.is_file()}
+        before = snapshot()
+        data = self.call('check', args=[], status='verified')
+        self.assertEqual((data['plan_id'], data['engine']), ('project', '2.7.0'))
+        self.assertEqual(data['hierarchy']['outstanding'], ['first', 'second'])
+        sub = self.call('check', '--plan', 'second', args=[], status='verified')['hierarchy']
+        self.assertEqual((sub['role'], sub['parent_step'], sub['parent_phase']), ('child', '1', '执行'))
+        self.assertEqual(sub['project']['run_id'], parent['run_id'])
+        self.assertNotIn('hierarchy', self.call('check', '--plan', 'unrelated', args=[], status='verified'))
+        self.assertEqual(snapshot(), before)
+        self.call('accept', '--evidence', 'early', args=self.selector(parent), status='children_pending')
+        for child in (first, second):
+            for _ in range(2):
+                child = self.call('accept', '--evidence', 'ok', args=self.selector(child))
+        data = self.call('check', args=[], status='verified')
+        self.assertEqual((data['step'], data['hierarchy']['completed']), ('1', 2))
+        self.call('accept', '--evidence', 'checked', args=self.selector(parent))
+        data = self.call('check', args=[], status='verified')
+        self.assertEqual((data['step'], data['hierarchy']['current']), ('2', []))
+        self.assertEqual(len(data['hierarchy']['children']), 2)
+
+    def test_root_project_and_completed_child(self):
+        parent = self.init()
+        child = self.init('--plan', 'task')
+        for _ in range(2):
+            child = self.call('accept', '--evidence', 'done', args=self.selector(child))
+        self.call('check', args=[], status='ambiguous')
+        self.call('check', args=self.selector(parent), status='verified')
+        path = self.project / '.planning/task/.plan-relay.json'
+        before = path.read_bytes()
+        self.link(parent, child)
+        self.assertEqual(before, path.read_bytes())
+        self.assertEqual(self.call('check', args=[], status='verified')['hierarchy']['completed'], 1)
+        self.call('accept', '--evidence', 'ok', args=self.selector(parent))
+
+    def test_link_identity_conflict_and_replay(self):
+        p = self.init('--plan', 'main')
+        c = self.init('--plan', 'task')
+        self.link(p, p, 'invalid_link')
+        self.link(p, dict(c, plan_id='../other'), 'invalid_selector')
+        self.link(p, dict(c, binding=p['binding']), 'binding_changed')
+        self.link(p, dict(c, run_id=p['run_id']), 'wrong_run')
+        self.link(p, dict(c, revision=42), 'revision_conflict')
+        self.link(dict(p, revision=42), c, 'revision_conflict')
+        self.assertFalse((self.project / '.planning/.plan-relay-index.json').exists())
+        self.link(p, c)
+        self.link(p, c, 'already_linked')
+        self.link(c, p, 'project_conflict')
+        self.call('check', '--plan', 'main', '--child', 'task', status='invalid_action', args=[])
+        self.call('note', '--note', 'no implicit writes', args=self.selector(p)[2:], status='ambiguous')
+
+    def test_link_pending_pause_and_lock(self):
+        p = self.init('--plan', 'main')
+        c = self.init('--plan', 'task')
+        lock = self.project / '.planning/task/.plan-relay.lock'
+        lock.mkdir()
+        self.link(p, c, 'busy')
+        lock.rmdir()
+        c = self.call('pause', args=self.selector(c))
+        self.link(p, c, 'inactive_plan')
+        c = self.call('resume', args=self.selector(c))
+        c = self.reserve(args=self.selector(c))
+        self.link(p, c, 'submission_pending')
+
+    def test_paused_project_preserves_child_receipt_only(self):
+        p = self.init('--plan', 'main')
+        c = self.init('--plan', 'task')
+        self.link(p, c)
+        c = self.reserve(args=self.selector(c))
+        p = self.call('pause', args=self.selector(p))
+        event = self.event(c['pending'])
+        c = self.call('receipt', args=self.selector(c), stdin=json.dumps(event))
+        c = self.call('resolve', '--attempt', 'a', '--job', 'j1', '--outcome', 'success',
+                      '--evidence', 'verified', args=self.selector(c))
+        self.reserve('other', args=self.selector(c), status='parent_inactive')
+        self.call('accept', '--evidence', 'no', args=self.selector(c), status='parent_inactive')
+        self.call('check', '--root', c['directory'], args=[], status='use_project_root')
+        self.call('resume', args=self.selector(p))
+        self.call('accept', '--evidence', 'checked', args=self.selector(c))
+
+    def test_index_damage_and_missing_evidence_block_accept(self):
+        p = self.init('--plan', 'main')
+        c = self.init('--plan', 'task')
+        self.link(p, c)
+        (self.project / '.planning/task/progress.md').write_text('conflict')
+        result = self.call('check', args=[], status='verified')
+        self.assertEqual(result['hierarchy']['current'][0]['state'], 'unverified')
+        self.call('accept', '--evidence', 'no', args=self.selector(p), status='children_pending')
+        (self.project / '.planning/.plan-relay-index.json').write_text('{}')
+        self.call('check', args=[], status='invalid_index')
+        self.call('accept', '--evidence', 'no', args=self.selector(p), status='invalid_index')
+
     def test_selection(self):
         first = self.init('--plan', 'one')
         self.init('--plan', 'two')
-        self.call('check', status='ambiguous', args=[])
+        self.assertEqual(self.call('check', status='ambiguous', args=[])['candidates'], ['one', 'two'])
         self.call('check', '--plan', 'two', '--binding', first['binding'], status='binding_changed', args=[])
         self.call('check', '--plan', '../oops', status='invalid_selector', args=[])
         self.call('init', '--plan', 'one', '--goal', 'X', '--phase', 'Y', status='already_exists', args=[])

@@ -2,7 +2,28 @@
 
 **独立的文件化规划 Skill，适用于需要中断、恢复和分阶段验收的 Codex 任务。** 从创建计划到记录提交和验收，全程使用本地 Python 标准库。无需安装 `planning-with-files`、无人值守技能或桌面插件。
 
-`$plan-relay` · **2.4.0** · Python 3.10+ · [GPL-3.0-only](LICENSE)
+`$plan-relay` · **2.7.0** · Python 3.10+ · [GPL-3.0-only](LICENSE)
+
+## 2.7.0：项目总计划与阶段计划关联
+
+引擎原生支持 **项目总计划 → 阶段 → 小目标**。日常下一步用 `next_step`，独立验收的小目标用命名子计划。确认归属后，`link` 将它登记到总计划当前阶段。关系保存在一份项目索引中，不移动目录，不修改历史回执。只读 `check` 自动定位已登记总计划，汇总当前阶段子任务；定向检查子计划可反查总计划和所属阶段。
+
+例如已有项目总计划 `report` 和独立任务 `charts`，可提出：
+
+```text
+$plan-relay 检查 report 当前阶段和 charts 的验收范围，确认匹配后将 charts 登记为该阶段的小目标。
+$plan-relay 只读汇总项目当前阶段、尚未验收的小目标和下一步。
+```
+
+每个项目根登记一个总计划。未完成或无法核验的子任务会阻止父阶段验收；子任务全部完成也不会自动代签父阶段。旧计划不自动迁移。未登记时 `ambiguous` 列出候选 ID，可用 `check --plan ID` 或 `check --plan @root` 定向核对。备份时务必保留 `.planning/.plan-relay-index.json` 及关联计划；登记后不要用旧引擎写入。详见[登记参数与恢复规则](references/binding.md)。
+
+## 2.6.0：临时让行不等于持续停止
+
+配合 unattended-progress 1.11.0 和 DIY 0.8.0，普通切窗和已确认的本次手动 Esc 可分别记为 window_switch、esc_exit。120 秒后，仅协调者核实后续独立步骤才可登记恢复自动判断；不自动解锁历史记录、接管或待核，不重放中断动作。见[协议](references/binding.md)。
+
+## 2.5.0：区分任务委托和接管后恢复
+
+配合 unattended-progress 1.10.0 与 DIYComputer Use 0.7.0，首次单步独占用 [`desktop --coordinated --task-authorized`](references/binding.md) 记录当前任务委托，不再伪作交还。它不解除后台限制、锁定、冲突、冷却或未决尝试，也不是操作许可。沿用 v2 格式。
 
 ## 2.4.0：计划结束后仍可记录收尾结果
 

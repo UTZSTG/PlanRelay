@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """PlanRelay 2: local planning, checkpoints and receipt reconciliation. No job execution."""
 import argparse
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -14,6 +15,10 @@ import tempfile
 import uuid
 
 STATE = '.plan-relay.json'
+ENGINE = '2.7.0'
+INDEX = '.plan-relay-index.json'
+PLAN_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,79}')
+YIELDS = ('window_switch', 'esc_exit')
 VIEWS = ('task_plan.md', 'progress.md', 'findings.md')
 PROBE_ERRORS = {'not_input_desktop', 'desktop_unverified', 'unsupported_platform',
                 'no_foreground', 'input_unavailable', 'ambiguous_time', 'probe_error',
@@ -55,38 +60,53 @@ def exists(path):
     return True
 
 
-def select(args):
+def project_root(args):
     root = Path(args.root or os.getenv('PWF_PLAN_ROOT') or Path.cwd())
     require(root.is_absolute() and exists(root) and root.is_dir(), 'invalid_selector')
     root = root.resolve(strict=True)
+    # An indexed named plan must use the project root, not a second standalone binding.
+    if root.parent.name == '.planning' and exists(root.parent / INDEX):
+        raise Refusal('use_project_root')
     group = root / '.planning'
     named = exists(group)
     require(not named or group.is_dir(), 'invalid_selector')
     require(args.plan != '' and args.root != '', 'invalid_selector')
-    pin = args.plan or os.getenv('PLAN_ID')
+    return root
+
+
+def select(root, pin, create=False, direct=False):
+    group = root / '.planning'
+    named = exists(group)
     if pin:
-        require(isinstance(pin, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,79}', pin), 'invalid_selector')
+        require(isinstance(pin, str) and PLAN_ID.fullmatch(pin), 'invalid_selector')
         dest = group / pin
         if not exists(dest):
-            require(args.action == 'init', 'invalid_selector')
+            require(create, 'invalid_selector')
             if not named:
                 group.mkdir()
             dest.mkdir()
         require(dest.is_dir(), 'invalid_selector')
         return dest.resolve(), pin
-    if named:
+    if named and not direct:
         candidates = [p for p in group.iterdir() if exists(p) and p.is_dir()
                       and (exists(p / VIEWS[0]) or exists(p / STATE))]
-        require(len(candidates) <= 1, 'ambiguous')
+
+        def ambiguous():
+            error = Refusal('ambiguous')
+            error.candidates = sorted(p.name for p in candidates if PLAN_ID.fullmatch(p.name))
+            raise error
+
+        if len(candidates) > 1:
+            ambiguous()
         pointer = group / '.active_plan'
         if exists(pointer):
             require(pointer.is_file() and candidates and
                     pointer.read_text('utf-8-sig').strip() == candidates[0].name, 'unresolved')
         if candidates:
-            require(args.action != 'init', 'ambiguous')
-            require(not exists(root / VIEWS[0]) or pointer.is_file(), 'ambiguous')
+            if create or (exists(root / VIEWS[0]) and not pointer.is_file()):
+                ambiguous()
             dest = candidates[0]
-            require(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,79}', dest.name), 'invalid_selector')
+            require(PLAN_ID.fullmatch(dest.name), 'invalid_selector')
             return dest, dest.name
     return root, None
 
@@ -175,7 +195,7 @@ def summary(s):
                 revision=s['revision'], state=s['state'], goal=s['goal'], next_step=s['next'],
                 step=None if s['state'] == 'completed' else str(s['index'] + 1),
                 total=len(s['phases']), pending=s['pending'], last=s['log'][-1],
-                desktop=s.get('desktop'), engine='2.4.0', handoff=s.get('handoff'),
+                desktop=s.get('desktop'), engine=ENGINE, handoff=s.get('handoff'),
                 phase=s['phases'][s['index']] if s['state'] != 'completed' else None)
 
 
@@ -270,8 +290,35 @@ def update(s, binding, a, now):
         return note
     if op == 'desktop':
         require(a.mode in ('auto', 'background', 'exclusive', 'locked'), 'invalid_mode')
-        require(a.reason in ('ready', 'busy', 'unknown', 'conflict', 'user', 'away'), 'invalid_reason')
+        require(a.reason in ('ready', 'busy', 'unknown', 'conflict', 'user', 'away', *YIELDS), 'invalid_reason')
         prior = s.get('desktop') or {}
+        temporary = prior.get('reason') in YIELDS
+        if a.reason in YIELDS:
+            require(a.coordinated and a.mode == 'auto' and not a.handback, 'invalid_action')
+            require(s.get('desktop') is None or (
+                prior.get('mode') in ('auto', 'exclusive') and prior.get('conflicts') == 0
+                and prior.get('reason') in ('ready', 'busy', 'unknown')), 'desktop_review')
+            deadline = prior.get('cooldown_until')
+            require(not deadline or datetime.fromisoformat(now) >= datetime.fromisoformat(deadline),
+                    'desktop_cooling')
+        if a.independent:
+            require(temporary and prior.get('mode') == 'auto' and prior.get('conflicts') == 0,
+                    'desktop_review')
+            observed = datetime.fromisoformat(prior['observed_at'])
+            require(observed.tzinfo is not None and datetime.fromisoformat(prior['cooldown_until'])
+                    == observed + timedelta(seconds=120), 'desktop_review')
+        elif temporary:
+            # A stop or a stronger lock may supersede a yield, never a generic ready/busy.
+            require(a.mode == 'locked' and a.reason in ('user', 'conflict') and not a.handback,
+                    'independent_step_required')
+        if a.task_authorized or a.independent:
+            # A current task declaration is neither a handback nor a reusable lease.
+            require(s['pending'] is None, 'submission_pending')
+            handoff = s.get('handoff')
+            require(not handoff or handoff['status'] in ('active', 'fallback'), 'handoff_pending')
+            if a.task_authorized and s.get('desktop') is not None:
+                require(prior.get('mode') in ('auto', 'exclusive') and prior.get('conflicts') == 0
+                        and prior.get('reason') in ('ready', 'busy', 'unknown'), 'handback_required')
         if a.coordinated:
             if a.reason == 'conflict':
                 require(a.mode == 'locked' and not a.handback, 'lock_required')
@@ -293,14 +340,16 @@ def update(s, binding, a, now):
             reliable = dict(reason=a.reason, mode=a.mode, observed_at=now)
         if prior.get('mode') == 'locked' and a.mode != 'locked':
             require(a.handback, 'handback_required')
-        if a.mode == 'exclusive' and prior.get('mode') != 'exclusive':
+        if a.mode == 'exclusive' and prior.get('mode') != 'exclusive' and not a.task_authorized:
             require(a.handback, 'handback_required')
         conflicts = prior.get('conflicts', 0)
         deadline = prior.get('cooldown_until')
         if a.reason == 'ready':
             require(not deadline or datetime.fromisoformat(now) >= datetime.fromisoformat(deadline), 'desktop_cooling')
             require(conflicts < 2 or a.handback, 'handback_required')
-        if a.reason == 'conflict':
+        if a.reason in YIELDS:
+            deadline = (datetime.fromisoformat(now) + timedelta(seconds=120)).isoformat()
+        elif a.reason == 'conflict':
             conflicts += 1
             deadline = (datetime.fromisoformat(now) + timedelta(seconds=120)).isoformat()
         elif a.handback or a.reason == 'ready':
@@ -308,6 +357,8 @@ def update(s, binding, a, now):
         s['desktop'] = dict(mode=a.mode, reason=a.reason, conflicts=conflicts,
                             probe_error=error, probe_failures=failures, last_reliable=reliable,
                             observed_at=now, cooldown_until=deadline, next_check=text(a.next_step))
+        if a.task_authorized:
+            s['desktop']['source'] = 'task'
         return json.dumps(s['desktop'], ensure_ascii=False)
     if op == 'receipt':
         return receipt(s, binding, sys.stdin.buffer.read().decode('utf-8-sig'))
@@ -430,9 +481,155 @@ def execute(a, folder, pin):
     return dict(base, status='saved', sha256=digest(render(s)[VIEWS[0]]), **summary(s))
 
 
+@contextmanager
+def locked(folder):
+    lock = folder / '.plan-relay.lock'
+    try:
+        lock.mkdir()
+    except FileExistsError:
+        raise Refusal('busy')
+    try:
+        yield
+    finally:
+        lock.rmdir()
+
+
+def read_plan(folder, pin, binding=None, run=None):
+    lock = folder / '.plan-relay.lock'
+    require(not exists(lock), 'busy')
+    before = snapshot(folder)
+    result = execute(argparse.Namespace(action='check', binding=binding, run=run), folder, pin)
+    require(not exists(lock) and before == snapshot(folder), 'file_conflict')
+    return result
+
+
+def identity(plan):
+    return {key: plan[key] for key in ('plan_id', 'binding', 'run_id')}
+
+
+def load_index(path):
+    if not exists(path):
+        return None
+    require(path.is_file(), 'unsafe_path')
+    try:
+        data = json.loads(path.read_bytes())
+        checksum = data.pop('checksum')
+        require(data['version'] == 1 and checksum == state_hash(data)
+                and isinstance(data['children'], list) and data['children'], 'invalid_index')
+        seen = set()
+        for ref in [data['project'], *data['children']]:
+            pin = ref['plan_id']
+            require((pin is None and ref is data['project']) or PLAN_ID.fullmatch(pin), 'invalid_index')
+            require(re.fullmatch('[0-9a-f]{64}', ref['binding']) and
+                    re.fullmatch('[0-9a-f]{32}', ref['run_id']) and
+                    ref['binding'] not in seen, 'invalid_index')
+            seen.add(ref['binding'])
+            if ref is not data['project']:
+                require(re.fullmatch('[1-9][0-9]*', ref['parent_step']) and
+                        isinstance(ref['parent_phase'], str), 'invalid_index')
+        return data
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise Refusal('invalid_index')
+
+
+def link(a, root, folder, pin, path):
+    # One index, one project per root. Edges always point to a stage of that
+    # project, so adding an edge cannot turn a child into another parent.
+    child, child_id = select(root, a.child)
+    require(child != folder, 'invalid_link')
+    with locked(path.parent), locked(folder), locked(child):
+        parent = execute(argparse.Namespace(action='check', binding=a.binding, run=a.run), folder, pin)
+        target = execute(argparse.Namespace(action='check', binding=a.child_binding, run=a.child_run),
+                         child, child_id)
+        for plan, rev in ((parent, a.revision), (target, a.child_revision)):
+            require(plan['status'] == 'verified' and plan['mode'] == 'relay', 'unverified_plan')
+            require(plan['revision'] == rev, 'revision_conflict')
+            require(plan['pending'] is None, 'submission_pending')
+            require(not plan['handoff'] or plan['handoff']['status'] in ('active', 'fallback'),
+                    'handoff_pending')
+        require(parent['state'] == 'active' and target['state'] in ('active', 'completed'), 'inactive_plan')
+        old = load_index(path)
+        if old:
+            require(old['project'] == identity(parent), 'project_conflict')
+            require(all(c['binding'] != target['binding'] for c in old['children']), 'already_linked')
+        edge = dict(identity(target), parent_step=parent['step'], parent_phase=parent['phase'])
+        children = old['children'] if old else []
+        data = dict(version=1, project=identity(parent), children=children + [edge])
+        require(load_index(path) == old, 'file_conflict')
+        atomic(path, json.dumps(dict(data, checksum=state_hash(data)), ensure_ascii=False, indent=2).encode())
+        require(load_index(path) == data, 'file_conflict')
+        return dict(parent, status='saved', linked=edge)
+
+
+def hierarchy(root, index, plan):
+    project = index['project']
+    children = index['children']
+    if plan['binding'] != project['binding']:
+        for c in children:
+            if c['binding'] == plan['binding']:
+                require(c['run_id'] == plan.get('run_id'), 'wrong_run')
+                folder, pin = select(root, project['plan_id'], direct=True)
+                parent = read_plan(folder, pin, project['binding'], project['run_id'])
+                require(parent['status'] == 'verified', 'unverified_plan')
+                return dict(role='child', project=project, parent_step=c['parent_step'],
+                            parent_phase=c['parent_phase'], project_state=parent['state'],
+                            project_step=parent['step'])
+        return None
+    require(project['run_id'] == plan.get('run_id'), 'wrong_run')
+    # Derive progress from actual checks, never copy terminal flags into the parent.
+    current = []
+    for c in children:
+        if c['parent_step'] != plan['step']:
+            continue
+        require(c['parent_phase'] == plan['phase'], 'phase_conflict')
+        row = dict(plan_id=c['plan_id'])
+        try:
+            folder, pin = select(root, c['plan_id'])
+            result = read_plan(folder, pin, c['binding'], c['run_id'])
+            require(result['status'] == 'verified', 'unverified_plan')
+            row.update(state=result['state'], next_step=result['next_step'],
+                       pending=result['pending'] is not None, revision=result['revision'])
+        except (Refusal, OSError, ValueError, KeyError, TypeError, IndexError, AttributeError):
+            row.update(state='unverified')
+        current.append(row)
+    outstanding = [r['plan_id'] for r in current if r['state'] != 'completed' or r.get('pending')]
+    return dict(role='project', children=children, current=current, outstanding=outstanding,
+                completed=len(current) - len(outstanding))
+
+
+def guarded_write(a, root, folder, pin, index):
+    project = index['project']
+    binding = digest(str(folder).encode())
+    if binding == project['binding']:
+        if a.action == 'accept':
+            parent = execute(argparse.Namespace(action='check', binding=a.binding, run=a.run), folder, pin)
+            require(parent['status'] == 'verified', 'unverified_plan')
+            require(not hierarchy(root, index, parent)['outstanding'], 'children_pending')
+    else:
+        edge = next((c for c in index['children'] if c['binding'] == binding), None)
+        if edge:
+            require(a.run == edge['run_id'], 'wrong_run')
+            parent_dir, parent_id = select(root, project['plan_id'], direct=True)
+            with locked(parent_dir):
+                check = argparse.Namespace(action='check', binding=project['binding'], run=project['run_id'])
+                parent = execute(check, parent_dir, parent_id)
+                require(parent['status'] == 'verified', 'unverified_plan')
+                require(parent['state'] == 'active' and parent['step'] == edge['parent_step']
+                        and parent['phase'] == edge['parent_phase'], 'parent_inactive')
+                require(not parent['pending'], 'submission_pending')
+                require(not parent['handoff'] or parent['handoff']['status'] in ('active', 'fallback'),
+                        'handoff_pending')
+                return execute(a, folder, pin)
+    return execute(a, folder, pin)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices='init check note finding desktop reserve receipt resolve accept handoff pause resume stop repair closeout'.split())
+    parser.add_argument('action', choices='init check link note finding desktop reserve receipt resolve accept handoff pause resume stop repair closeout'.split())
+    parser.add_argument('--child')
+    parser.add_argument('--child-run')
+    parser.add_argument('--child-binding')
+    parser.add_argument('--child-revision', type=int)
     parser.add_argument('--handoff')
     parser.add_argument('--coordinated', action='store_true')
     parser.add_argument('--after', type=int)
@@ -444,12 +641,20 @@ def main():
     parser.add_argument('--reason')
     parser.add_argument('--probe-error')
     parser.add_argument('--handback', action='store_true')
+    parser.add_argument('--task-authorized', action='store_true')
+    parser.add_argument('--independent', action='store_true')
     parser.add_argument('--manual', action='store_true')
     parser.add_argument('--withdrawn', action='store_true')
     parser.add_argument('--revision', type=int)
     parser.add_argument('--phase', action='append')
     a = parser.parse_args()
     require(not a.coordinated or a.action == 'desktop', 'invalid_action')
+    if a.independent:
+        require(a.coordinated and not a.handback and a.mode == 'auto' and a.reason == 'ready',
+                'invalid_action')
+    if a.task_authorized:
+        require(a.coordinated and not a.handback and a.mode == 'exclusive' and a.reason == 'ready',
+                'invalid_action')
     require(a.action == 'closeout' or (a.after is None and a.goal_status is None and a.schedule_status is None),
             'invalid_action')
     require(a.probe_error is None or (a.action == 'desktop' and a.reason == 'unknown'), 'invalid_action')
@@ -462,22 +667,42 @@ def main():
         require(a.goal and a.phase, 'missing_goal_or_phases')
         for value in [a.goal, *a.phase]:
             text(value)
-    folder, pin = select(a)
-    lock = folder / '.plan-relay.lock'
+    root = project_root(a)
+    path = root / '.planning' / INDEX
+    pin = a.plan or os.getenv('PLAN_ID') or None
+    child_args = (a.child, a.child_binding, a.child_run, a.child_revision)
+    if a.action == 'link':
+        require(a.plan and a.binding and a.run and a.revision and all(child_args), 'missing_identity')
+    else:
+        require(all(v is None for v in child_args), 'invalid_action')
+    index = load_index(path) if a.action == 'check' else None
+    implicit = index is not None and pin is None
+    if implicit:
+        pin = index['project']['plan_id']
+    direct = a.plan == '@root' or implicit
+    require(not (direct and a.action == 'init'), 'invalid_selector')
+    folder, pin = select(root, None if a.plan == '@root' else pin, a.action == 'init', direct)
     if a.action == 'check':
-        require(not exists(lock), 'busy')
-        before = snapshot(folder)
-        result = execute(a, folder, pin)
-        require(not exists(lock) and before == snapshot(folder), 'file_conflict')
+        result = read_plan(folder, pin, a.binding, a.run)
+        if index and result['status'] == 'verified':
+            if implicit:
+                require(result['binding'] == index['project']['binding'], 'binding_changed')
+            info = hierarchy(root, index, result)
+            require(load_index(path) == index and
+                    read_plan(folder, pin, a.binding, a.run) == result,
+                    'file_conflict')
+            if info:
+                result['hierarchy'] = info
         return result
-    try:
-        lock.mkdir()
-    except FileExistsError:
-        raise Refusal('busy')
-    try:
+    if a.action == 'link':
+        return link(a, root, folder, pin, path)
+    with locked(folder):
+        if a.action in ('accept', 'reserve', 'resume', 'handoff') or (
+                a.action == 'desktop' and a.mode == 'exclusive'):
+            index = load_index(path)
+            if index:
+                return guarded_write(a, root, folder, pin, index)
         return execute(a, folder, pin)
-    finally:
-        lock.rmdir()
 
 
 if __name__ == '__main__':
@@ -485,6 +710,8 @@ if __name__ == '__main__':
         result = main()
     except Refusal as exc:
         result = dict(status=str(exc))
+        if hasattr(exc, 'candidates'):
+            result['candidates'] = exc.candidates
     except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError):
         result = dict(status='check_failed')
     print(json.dumps(result, ensure_ascii=True, separators=(',', ':')))
