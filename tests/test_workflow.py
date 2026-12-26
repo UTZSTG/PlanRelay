@@ -458,7 +458,7 @@ class Workflow(unittest.TestCase):
             return {f: f.read_bytes() for f in self.project.rglob('*') if f.is_file()}
         before = snapshot()
         data = self.call('check', args=[], status='verified')
-        self.assertEqual((data['plan_id'], data['engine']), ('project', '2.7.0'))
+        self.assertEqual((data['plan_id'], data['engine']), ('project', '2.8.0'))
         self.assertEqual(data['hierarchy']['outstanding'], ['first', 'second'])
         sub = self.call('check', '--plan', 'second', args=[], status='verified')['hierarchy']
         self.assertEqual((sub['role'], sub['parent_step'], sub['parent_phase']), ('child', '1', '执行'))
@@ -532,7 +532,12 @@ class Workflow(unittest.TestCase):
         self.reserve('other', args=self.selector(c), status='parent_inactive')
         self.call('accept', '--evidence', 'no', args=self.selector(c), status='parent_inactive')
         self.call('check', '--root', c['directory'], args=[], status='use_project_root')
-        self.call('resume', args=self.selector(p))
+        self.call('note', '--note', 'no', args=self.selector(c), status='parent_inactive')
+        p = self.call('resume', args=self.selector(p))
+        p = self.reserve('parent', args=self.selector(p))
+        self.call('finding', '--note', 'no', args=self.selector(c), status='submission_pending')
+        self.call('resolve', '--attempt', 'parent', '--outcome', 'not_sent', '--evidence', 'not dispatched',
+                  args=self.selector(p))
         self.call('accept', '--evidence', 'checked', args=self.selector(c))
 
     def test_index_damage_and_missing_evidence_block_accept(self):

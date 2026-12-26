@@ -15,7 +15,7 @@ import tempfile
 import uuid
 
 STATE = '.plan-relay.json'
-ENGINE = '2.7.0'
+ENGINE = '2.8.0'
 INDEX = '.plan-relay-index.json'
 PLAN_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,79}')
 YIELDS = ('window_switch', 'esc_exit')
@@ -135,10 +135,12 @@ def legacy(folder, pin, data):
         match = re.findall(r'(?im)^[ \t]*-?\s*\*\*Status:\*\*\s*(pending|in_progress|complete)\s*$', phase)
         require(len(match) == 1, 'invalid_format')
         statuses.append(match[0].lower())
-    require(statuses.count('in_progress') <= 1, 'invalid_format')
-    steps = re.findall(r'(?im)^## Next Step[ \t]*\r?\n([^\r\n]+)', body)
+    active = [i for i, status in enumerate(statuses, 1) if status == 'in_progress']
+    steps = re.findall(r'(?im)^## Next Step[ \t]*\r?\n(?:[ \t]*\r?\n)*(?![ \t]*#)([^\r\n]*[^\s\r\n][^\r\n]*)', body)
     return dict(mode=mode, attested=attested, writable=False, phases=statuses,
-                next_step=steps[0] if len(steps) == 1 else None)
+                current_phase=active[-1] if active else None,
+                warnings=['multiple_in_progress'] if len(active) > 1 else [],
+                next_step=steps[0].strip() if len(steps) == 1 else None)
 
 
 def render(s):
@@ -573,7 +575,7 @@ def hierarchy(root, index, plan):
                 require(parent['status'] == 'verified', 'unverified_plan')
                 return dict(role='child', project=project, parent_step=c['parent_step'],
                             parent_phase=c['parent_phase'], project_state=parent['state'],
-                            project_step=parent['step'])
+                            project_step=parent['step'], project_pending=parent['pending'] is not None)
         return None
     require(project['run_id'] == plan.get('run_id'), 'wrong_run')
     # Derive progress from actual checks, never copy terminal flags into the parent.
@@ -623,9 +625,72 @@ def guarded_write(a, root, folder, pin, index):
     return execute(a, folder, pin)
 
 
+def adopt(a, root):
+    """Derive a separate named plan. The source is never an output path."""
+    require(a.plan == '@root' and a.into and PLAN_ID.fullmatch(a.into)
+            and not any((a.binding, a.run, a.revision is not None, a.goal, a.phase))
+            and not (a.backup and a.confirm), 'invalid_selector')
+    group = root / '.planning'
+    dest = group / a.into
+    require(not exists(dest), 'already_exists')
+    source = snapshot(root)
+    require(set(source) == set(VIEWS), 'plain_legacy_required')
+    old = read_plan(root, None)
+    require(snapshot(root) == source and old['mode'] == 'legacy', 'file_conflict')
+    body = source[VIEWS[0]].decode('utf-8-sig')
+    goals = re.findall(r'(?im)^## Goal[ \t]*\r?\n(?:[ \t]*\r?\n)*([^\r\n]+)', body)
+    require(len(goals) == 1 and not goals[0].lstrip().startswith('#'), 'invalid_goal')
+    headings = re.findall(r'(?im)^###\s+Phase\s+\d+\b[^\r\n]*', body)
+    order = [i for i, status in enumerate(old['phases']) if status != 'complete']
+    require(order and len(headings) == len(old['phases']), 'no_open_phases')
+    if old['current_phase'] is not None:
+        order.sort(key=lambda i: i != old['current_phase'] - 1)
+    phases = [text(headings[i][4:].strip()) for i in order]
+    preview = dict(source=old['binding'], hashes=hashes(source), into=a.into,
+                   goal=text(goals[0]), phases=phases, warnings=old['warnings'],
+                   next_step=text(old['next_step']) if old['next_step'] else phases[0])
+    ref = state_hash(preview)
+    backup = root / ('.plan-relay-backup-' + ref)
+    if a.backup is None and a.confirm is None:
+        return dict(status='preview', fingerprint=ref, **preview)
+    require((a.backup or a.confirm) == ref, 'preview_changed')
+    with locked(root):
+        require(snapshot(root) == source, 'file_conflict')
+        if a.backup:
+            require(not exists(backup), 'backup_exists')
+            backup.mkdir()
+            for name, blob in source.items():
+                with (backup / name).open('xb') as f:
+                    f.write(blob)
+        require(exists(backup) and backup.is_dir() and snapshot(backup) == source, 'backup_mismatch')
+        require(snapshot(root) == source, 'file_conflict')
+        if a.backup:
+            return dict(status='backed_up', fingerprint=ref, directory=str(backup))
+        if not exists(group):
+            group.mkdir()
+        with locked(group):
+            require(not exists(dest), 'already_exists')
+            dest.mkdir()
+            with locked(dest):
+                args = argparse.Namespace(action='init', binding=None, run=None, revision=None,
+                                          goal=preview['goal'], phase=phases)
+                created = execute(args, dest, a.into)
+                args = argparse.Namespace(action='note', binding=created['binding'], run=created['run_id'],
+                                          revision=created['revision'], note='legacy backup: ' + ref,
+                                          next_step=preview['next_step'])
+                saved = execute(args, dest, a.into)
+            result = read_plan(dest, a.into, saved['binding'], saved['run_id'])
+            require(result == dict(saved, status='verified') and snapshot(root) == source
+                    and snapshot(backup) == source, 'file_conflict')
+            return dict(saved, fingerprint=ref, verified=True)
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices='init check link note finding desktop reserve receipt resolve accept handoff pause resume stop repair closeout'.split())
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument('action', choices='init adopt check link note finding desktop reserve receipt resolve accept handoff pause resume stop repair closeout'.split())
+    parser.add_argument('--into')
+    parser.add_argument('--backup')
+    parser.add_argument('--confirm')
     parser.add_argument('--child')
     parser.add_argument('--child-run')
     parser.add_argument('--child-binding')
@@ -675,6 +740,9 @@ def main():
         require(a.plan and a.binding and a.run and a.revision and all(child_args), 'missing_identity')
     else:
         require(all(v is None for v in child_args), 'invalid_action')
+    if a.action == 'adopt':
+        return adopt(a, root)
+    require(a.into is None and a.backup is None and a.confirm is None, 'invalid_action')
     index = load_index(path) if a.action == 'check' else None
     implicit = index is not None and pin is None
     if implicit:
@@ -697,8 +765,9 @@ def main():
     if a.action == 'link':
         return link(a, root, folder, pin, path)
     with locked(folder):
-        if a.action in ('accept', 'reserve', 'resume', 'handoff') or (
-                a.action == 'desktop' and a.mode == 'exclusive'):
+        # Preserve stop/yield and reconciliation of previously sent operations.
+        if a.action in ('accept', 'reserve', 'resume', 'handoff', 'note', 'finding', 'repair') or (
+                a.action == 'desktop' and (a.mode == 'exclusive' or a.reason == 'ready')):
             index = load_index(path)
             if index:
                 return guarded_write(a, root, folder, pin, index)
@@ -715,4 +784,4 @@ if __name__ == '__main__':
     except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError):
         result = dict(status='check_failed')
     print(json.dumps(result, ensure_ascii=True, separators=(',', ':')))
-    sys.exit(0 if result['status'] in ('verified', 'saved') else 1)
+    sys.exit(0 if result['status'] in ('verified', 'saved', 'preview', 'backed_up') else 1)
